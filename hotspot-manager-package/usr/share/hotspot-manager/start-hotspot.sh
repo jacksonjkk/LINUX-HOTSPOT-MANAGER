@@ -99,10 +99,28 @@ wpa=2
 wpa_passphrase=$PASSPHRASE
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
+# Phones go to sleep briefly; hostapd's default 300s inactivity timeout kicks
+# them off, and this Realtek driver often cannot re-associate them afterwards.
+skip_inactivity_poll=1
+ap_max_inactivity=3600
+max_num_sta=16
 EOF
 
+# Keep the USB radio awake; autosuspend can silently kill the AP after idle.
+mkdir -p /etc/udev/rules.d
+cat > /etc/udev/rules.d/99-hotspot-dongle.rules <<'EOF'
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="8179", ATTR{power/autosuspend_delay_ms}="-1", ATTR{power/control}="on"
+EOF
+SYS=$(readlink -f "/sys/class/net/$AP_IF/device" 2>/dev/null)
+if [ -n "$SYS" ]; then
+  USBDEV=$(dirname "$SYS")
+  echo -1 > "$USBDEV/power/autosuspend_delay_ms" 2>/dev/null || true
+  echo on > "$USBDEV/power/control" 2>/dev/null || true
+fi
+iw dev "$AP_IF" set power_save off >/dev/null 2>&1 || true
+
 log "Starting hostapd on $AP_IF (channel $CHANNEL)"
-hostapd /etc/hostapd/hotspot-dongle.conf -B || die "hostapd failed to start"
+hostapd /etc/hostapd/hotspot-dongle.conf -B -f /var/log/hostapd-hotspot.log || die "hostapd failed to start"
 sleep 2
 
 # --- 4. Address + DHCP -----------------------------------------------------
