@@ -50,3 +50,22 @@ Edit the config file: `/etc/hotspot-manager/config.conf`
 sudo nano /etc/hotspot-manager/config.conf
 
 ### NOTE: THIS APPLICATION WORKS IF YOU HAVE TWO ADAPTERS WHERE ONE ACTS AS THE HOTSPOT AND THE OTHER ACTS AS THE OTHER WIFI RECEIVER  FOR EXAMPLE I USED INTEL NETWORK ADAPTER FOR HOTSPOTTING AND A REALTEK ADAPTER FOR RECEIVING A WIFI NETWORK I WANTED TO HOTSPOT
+
+## 🔧 PATCHED VERSION (dongle as the hotspot)
+This build swaps the roles: the USB Realtek dongle is now the ACCESS POINT and
+`wlo1` is the internet source.
+
+Changes from the original:
+- Uses `hostapd` + `dnsmasq` directly instead of `create_ap`. `create_ap` rejects
+  every channel on the `8188eu` driver because that driver prints channels as
+  `2437.0 MHz [6]` while create_ap expects `2437 MHz [6]`.
+- Forces the dongle onto the AP-capable DKMS `8188eu` driver (persistent, via
+  modprobe blacklist of `rtl8xxxu`).
+- Disconnects the dongle from NetworkManager before starting the AP.
+- SSID/password are read from `/etc/hotspot-manager/config.conf`, so the
+  "Advanced" dialog works. Restart the hotspot after changing them.
+- Connected-device list is filtered to the hotspot interface.
+
+Scripts installed with the package:
+- `/usr/share/hotspot-manager/start-hotspot.sh`
+- `/usr/share/hotspot-manager/stop-hotspot.sh`

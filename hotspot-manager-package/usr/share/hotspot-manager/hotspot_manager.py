@@ -6,12 +6,19 @@ from PyQt5 import QtWidgets, QtCore, QtGui
 
 # Configuration will be loaded from /etc/hotspot-manager/config.conf
 CONFIG_FILE = "/etc/hotspot-manager/config.conf"
+# Backend scripts shipped with this package. They use hostapd directly on the
+# USB dongle (AP) and share the internet from INTERNET_ADAPTER. create_ap is
+# not used: it rejects every channel on the 8188eu driver.
+START_SCRIPT = "/usr/share/hotspot-manager/start-hotspot.sh"
+STOP_SCRIPT = "/usr/share/hotspot-manager/stop-hotspot.sh"
+HOSTAPD_CONF = "/etc/hostapd/hotspot-dongle.conf"
+DNSMASQ_CONF = "/etc/dnsmasq-hotspot-dongle.conf"
 
 def load_config():
     """Load configuration from file or use defaults"""
     config = {
-        "HOTSPOT_NAME": "ParrotHotspot",
-        "HOTSPOT_PASSWORD": "Parrot123",
+        "HOTSPOT_NAME": "jaksonjk-hotspot",
+        "HOTSPOT_PASSWORD": "jaksonjk-2026",
         "INTERNET_ADAPTER": "wlo1", 
         "HOTSPOT_ADAPTER": "wlx20235199be72"
     }
@@ -35,6 +42,7 @@ HOTSPOT_NAME = config["HOTSPOT_NAME"]
 HOTSPOT_PASSWORD = config["HOTSPOT_PASSWORD"]
 INTERNET_ADAPTER = config["INTERNET_ADAPTER"]
 HOTSPOT_ADAPTER = config["HOTSPOT_ADAPTER"]
+AP_IF = HOTSPOT_ADAPTER
 
 class CircularButton(QtWidgets.QWidget):
     def __init__(self, parent=None):
@@ -399,84 +407,35 @@ class HotspotManager(QtWidgets.QWidget):
         return subprocess.run(full_command, capture_output=True, text=True)
 
     def create_stop_script(self):
-        """Create a temporary shell script that ONLY stops processes without touching the interface"""
-        script_content = f"""#!/bin/bash
-echo "Stopping hotspot processes..."
-
-# Method 1: Stop by adapter name (primary method) - this is the safest
-create_ap --stop {HOTSPOT_ADAPTER} 2>/dev/null || true
-sleep 2
-
-# Method 2: Stop by SSID
-create_ap --stop {HOTSPOT_NAME} 2>/dev/null || true
-sleep 1
-
-# Method 3: Kill create_ap processes gently
-pkill -f create_ap 2>/dev/null || true
-sleep 1
-
-# Method 4: Kill related services gently
-pkill -f hostapd 2>/dev/null || true
-pkill -f dnsmasq 2>/dev/null || true
-sleep 1
-
-# Method 5: Only if still running, force kill
-if pgrep -f create_ap > /dev/null; then
-    pkill -9 -f create_ap 2>/dev/null || true
-    pkill -9 -f hostapd 2>/dev/null || true
-    pkill -9 -f dnsmasq 2>/dev/null || true
-fi
-
-# DO NOT TOUCH THE INTERFACE - leave it as is
-echo "Hotspot processes stopped - interface left untouched"
-"""
-        
-        # Create temporary file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False) as f:
-            f.write(script_content)
-            script_path = f.name
-        
-        # Make script executable
-        os.chmod(script_path, 0o755)
-        return script_path
+        """Return the installed stop script (no temporary create_ap script)."""
+        return STOP_SCRIPT
 
     def start_hotspot(self):
-        # Start create_ap in daemon mode
-        result = self.run_as_root(["create_ap", "--daemon", INTERNET_ADAPTER, HOTSPOT_ADAPTER, HOTSPOT_NAME, HOTSPOT_PASSWORD])
+        result = self.run_as_root(["bash", START_SCRIPT])
         if result.returncode == 0:
             self.circular_btn.is_running = True
             self.status_label.setText("Hotspot Status: Running")
             self.status_label.setStyleSheet("font-size: 16px; font-weight: bold; padding: 10px; color: #ff6666;")
         else:
-            # Show error message if starting failed
-            err = result.stderr.strip() if result.stderr else ""
+            err = (result.stderr or result.stdout or "").strip()
             self.status_label.setText(f"Hotspot Status: Failed to start ({err})")
             self.status_label.setStyleSheet("font-size: 16px; font-weight: bold; padding: 10px; color: #ff6666;")
-        
+
         self.circular_btn.update()
 
     def stop_hotspot(self):
-        """Stop hotspot using a single script to avoid multiple authentication prompts"""
+        """Stop the hotspot with one polished script (single auth prompt)."""
         try:
-            # Create the stop script
-            script_path = self.create_stop_script()
-            
-            # Execute the script with root privileges (only one authentication required)
-            result = self.run_as_root([script_path])
-            
-            # Clean up the temporary script
-            try:
-                os.unlink(script_path)
-            except:
-                pass
-            
-            # Check if stop was successful
-            QtCore.QTimer.singleShot(3000, self.verify_stop_status)
-            
-            # Show immediate feedback
+            result = self.run_as_root(["bash", STOP_SCRIPT])
+
+            if result.returncode != 0 and (result.stderr or "").strip():
+                self.show_stop_error([("stop_script", result.returncode, result.stdout, result.stderr)])
+                return
+
+            QtCore.QTimer.singleShot(1500, self.verify_stop_status)
             self.status_label.setText("Hotspot Status: Stopping...")
             self.status_label.setStyleSheet("font-size: 16px; font-weight: bold; padding: 10px; color: #ffaa66;")
-            
+
         except Exception as e:
             self.show_stop_error([("script_execution", -1, "", str(e))])
 
@@ -500,8 +459,8 @@ echo "Hotspot processes stopped - interface left untouched"
         logs = []
         
         # Try the most reliable single command (safe version)
-        r = self.run_as_root(["pkill", "-9", "-f", "create_ap"])
-        logs.append(("force_kill_create_ap", r.returncode, r.stdout, r.stderr))
+        r = self.run_as_root(["bash", STOP_SCRIPT])
+        logs.append(("stop_script", r.returncode, r.stdout, r.stderr))
         
         # Wait and check again
         QtCore.QTimer.singleShot(2000, lambda: self.final_stop_verification(logs))
@@ -535,31 +494,23 @@ echo "Hotspot processes stopped - interface left untouched"
         dlg.setWindowTitle("Failed to Stop Hotspot")
         dlg.setIcon(QtWidgets.QMessageBox.Critical)
         dlg.setText("The hotspot could not be stopped. This might be due to:\n\n"
-                   "• create_ap process not responding\n"
+                   "• hostapd/dnsmasq not responding\n"
                    "• Network interface busy\n\n"
                    "Try stopping it manually from terminal with:\n"
-                   f"sudo create_ap --stop {HOTSPOT_ADAPTER}\n\n"
-                   "or\n\n"
-                   "sudo pkill -9 -f create_ap")
+                   f"sudo bash {STOP_SCRIPT}")
         dlg.setDetailedText("\n\n".join(detailed) or "No additional output")
         dlg.exec_()
 
     def is_hotspot_running(self):
-        """Check if hotspot is running by looking for processes only"""
+        """Check for our specific hostapd + dnsmasq instances."""
         try:
-            # Check for create_ap process
-            p1 = subprocess.run(["pgrep", "-f", "create_ap"], capture_output=True, text=True)
-            if p1.stdout.strip():
-                return True
-
-            # Check for hostapd process (used by create_ap)
-            p2 = subprocess.run(["pgrep", "-f", "hostapd"], capture_output=True, text=True)
-            if p2.stdout.strip():
-                return True
-
+            p1 = subprocess.run(["pgrep", "-f", f"hostapd {HOSTAPD_CONF}"],
+                                capture_output=True, text=True)
+            p2 = subprocess.run(["pgrep", "-f", f"dnsmasq --conf-file={DNSMASQ_CONF}"],
+                                capture_output=True, text=True)
+            return bool(p1.stdout.strip()) and bool(p2.stdout.strip())
         except Exception as e:
             print(f"Error checking hotspot status: {e}")
-            
         return False
 
     def update_devices(self):
@@ -585,17 +536,18 @@ echo "Hotspot processes stopped - interface left untouched"
             self.devices_table.setRowCount(0)
 
     def get_connected_devices(self):
+        """List clients actually seen on the hotspot interface."""
         devices = []
         try:
             with open("/proc/net/arp", "r") as f:
                 for line in f.readlines()[1:]:
                     parts = line.split()
-                    if len(parts) >= 4:
+                    if len(parts) >= 6 and parts[5] == AP_IF:
                         ip = parts[0]
                         mac = parts[3]
-                        if mac != "00:00:00:00:00:00":  # Filter out incomplete entries
+                        if mac != "00:00:00:00:00:00" and parts[2] != "0x0":
                             devices.append({"IP": ip, "MAC": mac})
-        except FileNotFoundError:
+        except (FileNotFoundError, OSError):
             pass
         return devices
 
